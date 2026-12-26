@@ -15,6 +15,367 @@ jobs:
           git checkout 474936c
           git submodule update --init --recursive
 
+      - name: Add ad blocker and d-pad cursor
+        run: |
+          mkdir -p src/app/src/main/java/org/mozilla/focus/adblock rust/src src/app/src/main/assets
+          cat > rust/Cargo.toml <<'KIT_EOF'
+          [package]
+          name = "adblockjni"
+          version = "0.1.0"
+          edition = "2021"
+
+          [lib]
+          crate-type = ["cdylib"]
+
+          [dependencies]
+          adblock = { version = "0.9", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+          jni = "0.21"
+          KIT_EOF
+          cat > rust/src/lib.rs <<'KIT_EOF'
+          use adblock::{lists::{FilterSet, ParseOptions}, request::Request, Engine};
+          use jni::objects::{JClass, JString};
+          use jni::sys::jboolean;
+          use jni::JNIEnv;
+          use std::sync::OnceLock;
+
+          static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+          fn text(env: &mut JNIEnv, s: &JString) -> String {
+              env.get_string(s).map(Into::into).unwrap_or_default()
+          }
+
+          #[no_mangle]
+          pub extern "system" fn Java_org_mozilla_focus_adblock_AdBlock_nativeLoad(mut env: JNIEnv, _: JClass, rules: JString) {
+              let rules = text(&mut env, &rules);
+              ENGINE.get_or_init(|| {
+                  let mut set = FilterSet::new(false);
+                  set.add_filter_list(&rules, ParseOptions::default());
+                  Engine::from_filter_set(set, true)
+              });
+          }
+
+          #[no_mangle]
+          pub extern "system" fn Java_org_mozilla_focus_adblock_AdBlock_nativeBlocks(mut env: JNIEnv, _: JClass, url: JString, page: JString, kind: JString) -> jboolean {
+              let Some(engine) = ENGINE.get() else { return 0 };
+              let (url, page, kind) = (text(&mut env, &url), text(&mut env, &page), text(&mut env, &kind));
+              Request::new(&url, &page, &kind)
+                  .map(|r| engine.check_network_request(&r).matched as jboolean)
+                  .unwrap_or(0)
+          }
+          KIT_EOF
+          cat > src/app/src/main/java/org/mozilla/focus/adblock/AdBlock.java <<'KIT_EOF'
+          package org.mozilla.focus.adblock;
+
+          import android.content.Context;
+          import android.webkit.WebResourceRequest;
+
+          import java.io.InputStream;
+          import java.util.Scanner;
+
+          public final class AdBlock {
+              private static boolean loaded;
+
+              private static native void nativeLoad(String rules);
+              private static native boolean nativeBlocks(String url, String page, String type);
+
+              private static synchronized void load(Context context) {
+                  if (loaded) return;
+                  try (InputStream in = context.getAssets().open("filters.txt");
+                       Scanner s = new Scanner(in, "UTF-8").useDelimiter("\\A")) {
+                      System.loadLibrary("adblockjni");
+                      nativeLoad(s.next());
+                      loaded = true;
+                  } catch (Exception e) {
+                      android.util.Log.e("AdBlock", "load failed", e);
+                  }
+              }
+
+              public static boolean blocks(Context context, WebResourceRequest request, String page) {
+                  load(context);
+                  if (!loaded || page == null || request.isForMainFrame()) return false;
+                  String accept = String.valueOf(request.getRequestHeaders().get("Accept"));
+                  String path = String.valueOf(request.getUrl().getPath());
+                  String type = accept.startsWith("text/css") ? "stylesheet"
+                          : accept.startsWith("image/") ? "image"
+                          : accept.startsWith("text/html") ? "subdocument"
+                          : path.endsWith(".js") ? "script" : "other";
+                  return nativeBlocks(request.getUrl().toString(), page, type);
+              }
+          }
+          KIT_EOF
+          cat > src/app/src/main/java/org/mozilla/focus/adblock/DpadCursor.java <<'KIT_EOF'
+          package org.mozilla.focus.adblock;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.SystemClock;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.View;
+
+          /** On-screen pointer driven by the d-pad. The # key turns it on and off. */
+          public final class DpadCursor {
+              private final Activity activity;
+              private final GradientDrawable dot = new GradientDrawable();
+              private boolean on;
+              private float x, y;
+
+              public DpadCursor(Activity activity) {
+                  this.activity = activity;
+                  dot.setShape(GradientDrawable.OVAL);
+                  dot.setColor(0xAAFF6D00);
+                  dot.setStroke(2, Color.WHITE);
+              }
+
+              public boolean handle(KeyEvent e) {
+                  View root = activity.getWindow().getDecorView();
+                  int key = e.getKeyCode();
+                  boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+                  if (key == KeyEvent.KEYCODE_POUND) {
+                      View focus = activity.getCurrentFocus();
+                      if (focus != null && focus.onCheckIsTextEditor()) return false;
+                      if (down && e.getRepeatCount() == 0) {
+                          on = !on;
+                          x = root.getWidth() / 2f;
+                          y = root.getHeight() / 2f;
+                          if (on) {
+                              root.getOverlay().add(dot);
+                              draw(root);
+                          } else {
+                              root.getOverlay().remove(dot);
+                          }
+                      }
+                      return true;
+                  }
+                  if (!on) return false;
+                  float step = e.getRepeatCount() > 3 ? 30 : 12;
+                  float dx = key == KeyEvent.KEYCODE_DPAD_LEFT ? -step : key == KeyEvent.KEYCODE_DPAD_RIGHT ? step : 0;
+                  float dy = key == KeyEvent.KEYCODE_DPAD_UP ? -step : key == KeyEvent.KEYCODE_DPAD_DOWN ? step : 0;
+                  if (dx != 0 || dy != 0) {
+                      if (down) {
+                          float top = root.getHeight() * 0.1f, bottom = root.getHeight() * 0.9f;
+                          if ((dy < 0 && y <= top) || (dy > 0 && y >= bottom)) scroll(root, dy > 0);
+                          else {
+                              x = Math.max(1, Math.min(root.getWidth() - 1, x + dx));
+                              y = Math.max(1, Math.min(root.getHeight() - 1, y + dy));
+                              draw(root);
+                          }
+                      }
+                      return true;
+                  }
+                  if (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER) {
+                      if (!down) {
+                          long t = SystemClock.uptimeMillis();
+                          touch(root, t, MotionEvent.ACTION_DOWN, y);
+                          touch(root, t, MotionEvent.ACTION_UP, y);
+                      }
+                      return true;
+                  }
+                  return false;
+              }
+
+              private void draw(View root) {
+                  dot.setBounds((int) x - 8, (int) y - 8, (int) x + 8, (int) y + 8);
+                  root.invalidate();
+              }
+
+              private void scroll(View root, boolean forward) {
+                  long t = SystemClock.uptimeMillis();
+                  float from = root.getHeight() * (forward ? 0.65f : 0.35f);
+                  float distance = root.getHeight() * (forward ? -0.3f : 0.3f);
+                  touch(root, t, MotionEvent.ACTION_DOWN, from);
+                  for (int i = 1; i <= 5; i++) touch(root, t, MotionEvent.ACTION_MOVE, from + distance * i / 5);
+                  touch(root, t, MotionEvent.ACTION_CANCEL, from + distance);
+              }
+
+              private void touch(View root, long start, int action, float atY) {
+                  MotionEvent m = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, atY, 0);
+                  root.dispatchTouchEvent(m);
+                  m.recycle();
+              }
+          }
+          KIT_EOF
+          cat > patch.py <<'KIT_EOF'
+          import pathlib
+          def sub(path, old, new):
+              p = pathlib.Path(path)
+              s = p.read_text()
+              assert old in s, f"not found in {path}: {old}"
+              p.write_text(s.replace(old, new, 1))
+
+          sub("app/src/webkit/java/org/mozilla/focus/webkit/TrackingProtectionWebViewClient.java",
+              "matcher.matches(resourceUri, Uri.parse(currentPageURL))) {",
+              "(matcher.matches(resourceUri, Uri.parse(currentPageURL))\n                || org.mozilla.focus.adblock.AdBlock.blocks(view.getContext(), request, currentPageURL))) {")
+          sub("app/src/main/java/org/mozilla/focus/activity/MainActivity.kt",
+              "    override fun onCreate(savedInstanceState: Bundle?) {",
+              """    private val dpadCursor by lazy { org.mozilla.focus.adblock.DpadCursor(this) }
+
+              override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+                  return softKeys.handle(event) || dpadCursor.handle(event) || super.dispatchKeyEvent(event)
+              }
+
+              private val softKeys by lazy { org.mozilla.focus.adblock.SoftKeys(this) }
+
+              override fun onPostCreate(savedInstanceState: Bundle?) {
+                  super.onPostCreate(savedInstanceState)
+                  softKeys.install()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {""")
+          KIT_EOF
+          cat > src/app/src/main/java/org/mozilla/focus/adblock/SoftKeys.java <<'KIT_EOF'
+          package org.mozilla.focus.adblock;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.webkit.WebView;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          import org.mozilla.focus.R;
+
+          /** Feature-phone layout: a softkey bar, a numbered menu and a speed dial. */
+          public final class SoftKeys {
+              private final Activity activity;
+              private final String[] names = {"DuckDuckGo", "Wikipedia", "YouTube", "GitHub"};
+              private final String[] urls = {"https://lite.duckduckgo.com/lite", "https://m.wikipedia.org",
+                      "https://m.youtube.com", "https://github.com"};
+
+              public SoftKeys(Activity activity) {
+                  this.activity = activity;
+              }
+
+              public void install() {
+                  FrameLayout content = activity.findViewById(android.R.id.content);
+                  int height = (int) (26 * activity.getResources().getDisplayMetrics().density);
+                  View page = content.getChildAt(0);
+                  FrameLayout.LayoutParams pageParams = (FrameLayout.LayoutParams) page.getLayoutParams();
+                  pageParams.bottomMargin = height;
+                  page.setLayoutParams(pageParams);
+
+                  LinearLayout bar = new LinearLayout(activity);
+                  bar.setBackgroundColor(Color.rgb(32, 52, 74));
+                  bar.addView(label("Menu", Gravity.START, v -> menu()), new LinearLayout.LayoutParams(0, -1, 1));
+                  bar.addView(label("Back", Gravity.END, v -> activity.onBackPressed()), new LinearLayout.LayoutParams(0, -1, 1));
+                  content.addView(bar, new FrameLayout.LayoutParams(-1, height, Gravity.BOTTOM));
+
+                  content.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+                      View old = activity.findViewById(R.id.browser_bottom_bar);
+                      if (old != null && old.getVisibility() != View.GONE) old.setVisibility(View.GONE);
+                  });
+              }
+
+              private TextView label(String text, int side, View.OnClickListener click) {
+                  TextView view = new TextView(activity);
+                  view.setText(text);
+                  view.setTextColor(Color.WHITE);
+                  view.setGravity(side | Gravity.CENTER_VERTICAL);
+                  view.setPadding(16, 0, 16, 0);
+                  view.setOnClickListener(click);
+                  return view;
+              }
+
+              public boolean handle(KeyEvent e) {
+                  int key = e.getKeyCode();
+                  View focus = activity.getCurrentFocus();
+                  boolean typing = focus != null && focus.onCheckIsTextEditor();
+                  if (key == KeyEvent.KEYCODE_MENU || key == KeyEvent.KEYCODE_SOFT_LEFT
+                          || (key == KeyEvent.KEYCODE_STAR && !typing)) {
+                      if (e.getAction() == KeyEvent.ACTION_UP) menu();
+                      return true;
+                  }
+                  return false;
+              }
+
+              private interface Pick {
+                  void at(int index);
+              }
+
+              private void list(String title, String[] items, Pick pick) {
+                  String[] numbered = new String[items.length];
+                  for (int i = 0; i < items.length; i++) numbered[i] = (i + 1) + "  " + items[i];
+                  AlertDialog dialog = new AlertDialog.Builder(activity).setTitle(title)
+                          .setItems(numbered, (d, i) -> pick.at(i)).create();
+                  dialog.setOnKeyListener((d, key, e) -> {
+                      int i = key - KeyEvent.KEYCODE_1;
+                      if (i < 0 || i >= items.length) return false;
+                      if (e.getAction() == KeyEvent.ACTION_UP) {
+                          d.dismiss();
+                          pick.at(i);
+                      }
+                      return true;
+                  });
+                  dialog.show();
+              }
+
+              private void menu() {
+                  list("Menu", new String[]{"Speed dial", "Go to address", "Forward", "Reload", "Exit"}, i -> {
+                      WebView web = find(activity.getWindow().getDecorView());
+                      if (i == 0) list("Speed dial", names, n -> open(urls[n]));
+                      else if (i == 1) address();
+                      else if (i == 2 && web != null) web.goForward();
+                      else if (i == 3 && web != null) web.reload();
+                      else if (i == 4) activity.finish();
+                  });
+              }
+
+              private void address() {
+                  EditText input = new EditText(activity);
+                  input.setSingleLine();
+                  new AlertDialog.Builder(activity).setTitle("Address or search").setView(input)
+                          .setPositiveButton("Go", (d, w) -> {
+                              String text = input.getText().toString().trim();
+                              if (text.isEmpty()) return;
+                              if (text.startsWith("http://") || text.startsWith("https://")) open(text);
+                              else if (text.contains(".") && !text.contains(" ")) open("https://" + text);
+                              else open("https://lite.duckduckgo.com/lite?q=" + Uri.encode(text));
+                          }).show();
+              }
+
+              private void open(String url) {
+                  activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                          .setClassName(activity, activity.getClass().getName()));
+              }
+
+              private WebView find(View view) {
+                  if (view instanceof WebView && view.isShown()) return (WebView) view;
+                  if (view instanceof ViewGroup) {
+                      ViewGroup group = (ViewGroup) view;
+                      for (int i = 0; i < group.getChildCount(); i++) {
+                          WebView found = find(group.getChildAt(i));
+                          if (found != null) return found;
+                      }
+                  }
+                  return null;
+              }
+          }
+          KIT_EOF
+          (cd src && python3 ../patch.py)
+          for f in filters/filters filters/privacy thirdparties/easylist thirdparties/easyprivacy; do
+            curl -fsSL "https://ublockorigin.github.io/uAssets/$f.txt"; echo
+          done > src/app/src/main/assets/filters.txt
+          echo '-keep class org.mozilla.focus.adblock.** { *; }' >> src/app/proguard-rules.pro
+
+      - name: Compile Rust blocker
+        run: |
+          rustup target add armv7-linux-androideabi aarch64-linux-android
+          cargo install cargo-ndk --version 3.5.4 --locked
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cd rust
+          cargo generate-lockfile
+          cargo update rmp --precise 0.8.14
+          cargo ndk -t armeabi-v7a -t arm64-v8a -p 21 -o ../src/app/src/main/jniLibs build --release
+
       # Gradle 5.6.4 and Android plugin 3.6.1 need an old JDK
       - uses: actions/setup-java@v4
         with:
