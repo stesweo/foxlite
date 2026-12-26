@@ -1,0 +1,31 @@
+name: Build FirefoxLite
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Fetch source and submodule
+        run: |
+          git clone --recurse-submodules https://github.com/mozilla-mobile/FirefoxLite src
+          cd src
+          git checkout 474936c
+          git submodule update --init --recursive
+
+      # Gradle 5.6.4 and Android plugin 3.6.1 need an old JDK
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Build debug APK
+        working-directory: src
+        run: ./gradlew assembleFocusWebkitDebug --stacktrace --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firefoxlite-debug
+          path: src/app/build/outputs/apk/**/*.apk
