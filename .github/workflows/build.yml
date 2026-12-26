@@ -236,6 +236,8 @@ jobs:
           import android.graphics.drawable.GradientDrawable;
           import android.graphics.drawable.StateListDrawable;
           import android.net.Uri;
+          import android.os.StrictMode;
+          import android.text.TextUtils;
           import android.view.Gravity;
           import android.view.KeyEvent;
           import android.view.View;
@@ -259,7 +261,9 @@ jobs:
               private static final int GREY = 0xFFE9EBEC, LINE = 0xFFC9CDD0, DARK = 0xFF2B3035, BLUE = 0xFF0E8BE0;
               private final Activity activity;
               private final List<String[]> sites = new ArrayList<>();
-              private LinearLayout panel, grid;
+              private LinearLayout panel, grid, header;
+              private TextView title, reload;
+              private EditText address;
               private boolean showClassic;
 
               public SoftKeys(Activity activity) {
@@ -274,23 +278,46 @@ jobs:
                   FrameLayout content = (FrameLayout) activity.findViewById(android.R.id.content);
                   int height = dp(40);
                   View page = content.getChildAt(0);
-                  FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) page.getLayoutParams();
-                  params.bottomMargin = height;
-                  page.setLayoutParams(params);
+                  int id = activity.getResources().getIdentifier("status_bar_height", "dimen", "android");
+                  int status = id > 0 ? activity.getResources().getDimensionPixelSize(id) : dp(24);
+                  int top = status + dp(58);
 
-                  loadSites();
-                  panel = column(Color.WHITE);
-                  LinearLayout header = column(GREY);
-                  header.setPadding(dp(6), dp(2), dp(6), dp(6));
-                  header.addView(text("Start page", 14, DARK), -1, dp(22));
+                  StrictMode.ThreadPolicy policy = StrictMode.allowThreadDiskReads();
+                  try {
+                      loadSites();
+                  } finally {
+                      StrictMode.setThreadPolicy(policy);
+                  }
+
+                  header = column(GREY);
+                  header.setPadding(dp(6), status, dp(6), dp(6));
+                  title = text("Start page", 13, DARK);
+                  title.setSingleLine();
+                  title.setEllipsize(TextUtils.TruncateAt.END);
+                  header.addView(title, -1, dp(20));
                   LinearLayout fields = new LinearLayout(activity);
-                  fields.addView(field("Enter address", false), new LinearLayout.LayoutParams(0, dp(32), 2));
+                  LinearLayout addressBox = new LinearLayout(activity);
+                  addressBox.setBackground(box(Color.WHITE));
+                  address = field("Enter address", false);
+                  address.setBackgroundColor(Color.TRANSPARENT);
+                  address.setSelectAllOnFocus(true);
+                  addressBox.addView(address, new LinearLayout.LayoutParams(0, -1, 1));
+                  reload = text("\u21BB", 18, DARK);
+                  reload.setFocusable(true);
+                  reload.setContentDescription("Reload");
+                  reload.setOnClickListener(v -> {
+                      WebView web = web();
+                      if (web != null) web.reload();
+                  });
+                  addressBox.addView(reload, dp(30), -1);
+                  fields.addView(addressBox, new LinearLayout.LayoutParams(0, dp(32), 2));
                   LinearLayout.LayoutParams search = new LinearLayout.LayoutParams(0, dp(32), 1);
                   search.leftMargin = dp(6);
                   fields.addView(field("Search", true), search);
                   header.addView(fields);
-                  panel.addView(header);
+                  content.addView(header, new FrameLayout.LayoutParams(-1, top, Gravity.TOP));
 
+                  panel = column(Color.WHITE);
                   LinearLayout tabs = new LinearLayout(activity);
                   tabs.addView(button("Home", DARK, GREY, v -> {
                       showClassic = true;
@@ -306,6 +333,7 @@ jobs:
                   panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
                   FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(-1, -1);
                   panelParams.bottomMargin = height;
+                  panelParams.topMargin = top;
                   content.addView(panel, panelParams);
                   panel.setVisibility(View.GONE);
                   fill();
@@ -335,15 +363,57 @@ jobs:
                   }
                   content.addView(bar, new FrameLayout.LayoutParams(-1, height, Gravity.BOTTOM));
 
-                  content.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
-                      View old = activity.findViewById(R.id.browser_bottom_bar);
-                      if (old != null && old.getVisibility() != View.GONE) old.setVisibility(View.GONE);
+                  content.getViewTreeObserver().addOnPreDrawListener(() -> {
+                      hide(R.id.browser_bottom_bar);
+                      hide(R.id.appbar);
+                      hide(R.id.inset_cover);
+                      View video = activity.findViewById(R.id.video_container);
+                      boolean full = video != null && video.isShown();
+                      show(header, !full);
+                      show(bar, !full);
+                      FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) page.getLayoutParams();
+                      int wantedTop = full ? 0 : top;
+                      if (params.topMargin != wantedTop) {
+                          params.topMargin = wantedTop;
+                          params.bottomMargin = full ? 0 : height;
+                          page.setLayoutParams(params);
+                      }
                       View home = activity.findViewById(R.id.home_container);
                       boolean atHome = home != null && home.isShown();
                       if (!atHome) showClassic = false;
-                      int wanted = atHome && !showClassic ? View.VISIBLE : View.GONE;
-                      if (panel.getVisibility() != wanted) panel.setVisibility(wanted);
+                      show(panel, atHome && !showClassic && !full);
+                      update(atHome);
+                      View decor = activity.getWindow().getDecorView();
+                      int flags = decor.getSystemUiVisibility();
+                      if (!full && (flags & View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) == 0) {
+                          decor.setSystemUiVisibility(flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+                      }
+                      return true;
                   });
+              }
+
+              private void show(View view, boolean visible) {
+                  int wanted = visible ? View.VISIBLE : View.GONE;
+                  if (view.getVisibility() != wanted) view.setVisibility(wanted);
+              }
+
+              private void hide(int id) {
+                  View view = activity.findViewById(id);
+                  if (view != null) show(view, false);
+              }
+
+              private WebView web() {
+                  return find(activity.getWindow().getDecorView(), WebView.class);
+              }
+
+              private void update(boolean atHome) {
+                  WebView web = atHome ? null : web();
+                  String name = web == null || web.getTitle() == null ? "Start page" : web.getTitle();
+                  if (web != null && web.getUrl() != null && web.getUrl().startsWith("https:")) name = "\uD83D\uDD12 " + name;
+                  String url = web == null || web.getUrl() == null ? "" : web.getUrl();
+                  if (!name.contentEquals(title.getText())) title.setText(name);
+                  if (!address.isFocused() && !url.contentEquals(address.getText())) address.setText(url);
+                  show(reload, web != null);
               }
 
               private void speedDial() {
@@ -407,7 +477,8 @@ jobs:
                   input.setOnEditorActionListener((v, action, event) -> {
                       if (event != null && event.getAction() != KeyEvent.ACTION_DOWN) return true;
                       go(input.getText().toString(), search);
-                      input.setText("");
+                      input.clearFocus();
+                      if (search) input.setText("");
                       return true;
                   });
                   return input;
@@ -574,6 +645,8 @@ jobs:
           }
           KIT_EOF
           (cd src && python3 ../patch.py)
+          # Keep StrictMode logging but stop the pop-up in debug builds
+          sed -i 's/penaltyLog().penaltyDialog()/penaltyLog()/' src/app/src/main/java/org/mozilla/focus/FocusApplication.kt
           # The old Android plugin cannot strip with a current NDK
           printf "\nandroid { packagingOptions { doNotStrip '**/*.so' } }\n" >> src/app/build.gradle
           printf '\n[profile.release]\nstrip = true\n' >> rust/Cargo.toml
